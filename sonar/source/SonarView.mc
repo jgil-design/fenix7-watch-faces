@@ -20,6 +20,7 @@ class SonarView extends WatchUi.WatchFace {
     private var _ys = null;          // contour y per column
     private var _ysAt = 0;
     private var _firstCol = 0;       // columns left of this have no heart rate history
+    private var _hrVals = null;      // heart rate per column, used to spread unknown hours
     private var _regions = [];
     private var _seed = 1;
 
@@ -138,40 +139,92 @@ class SonarView extends WatchUi.WatchFace {
             ys[i] = y;
         }
         _ys = ys;
+        _hrVals = vals;
         _ysAt = now;
     }
 
     // ---- hourly steps and calories, from snapshots kept in storage ----
+    //
+    // Watch faces only get running daily totals, so Sonar records the totals the
+    // first time it draws in each hour. Snapshots keep TOTAL calories and the
+    // time, so active calories per stretch are (total burned) minus (resting
+    // rate x time), which stays right even if the resting rate is recalibrated.
+    // When Sonar wasn't running for a while (another face was on), the activity
+    // from that stretch is spread over its hours, weighted by heart rate.
 
-    // Returns [[steps, cal], ...] for hours 0..23 of today (null where unknown).
-    private function hourly(steps as Number, cal as Number) as Array {
+    // How active hour k of today looked, from the heart rate on screen.
+    private function hourWeight(k as Number, midnight as Number, now as Number) as Float {
+        var vals = _hrVals;
+        if (vals == null) { return 1.0; }
+        var n = (vals as Array).size();
+        var t0 = midnight + k * 3600;
+        var tot = 0.0;
+        var cnt = 0;
+        var all = 0.0;
+        var allCnt = 0;
+        for (var c = _firstCol; c < n; c++) {
+            var hr = (vals as Array)[c] as Number;
+            var w = (hr > 60 ? hr - 60 : 0) + 2.0;
+            all += w; allCnt++;
+            var t = now - WINDOW + (c * WINDOW) / n;
+            if (t >= t0 && t < t0 + 3600) { tot += w; cnt++; }
+        }
+        if (cnt > 0) { return tot / cnt; }
+        return allCnt > 0 ? all / allCnt : 1.0;     // no heart rate for that hour: assume an average hour
+    }
+
+    // Returns [[steps, activeCal], ...] for hours 0..23 of today (null after now).
+    private function hourly(steps as Number, total as Number, now as Number) as Array {
         var g = Gregorian.info(Time.now(), Time.FORMAT_SHORT);
         var day = (g.year as Number) * 400 + (g.month as Number) * 32 + (g.day as Number);
         var h = g.hour as Number;
-        var store = Application.Storage.getValue("sonar");
+        var midnight = Time.today().value();
+        var store = Application.Storage.getValue("sonar2");
         var snaps;
         if (store == null || (store as Array)[0] != day) {
             snaps = new [24];
-            snaps[0] = [0, 0];
+            snaps[0] = [0, 0, midnight];
         } else {
             snaps = (store as Array)[1] as Array;
         }
         if (snaps[h] == null) {
-            snaps[h] = [steps, cal];
-            Application.Storage.setValue("sonar", [day, snaps]);
+            snaps[h] = [steps, total, now];
+            Application.Storage.setValue("sonar2", [day, snaps]);
         }
+        var rate = Data.restingPerDay(total, now - midnight);
+        var perSec = rate == null ? 0.0 : (rate as Float) / 86400.0;
+
         var out = new [24];
-        for (var i = 0; i <= h; i++) {
-            if (snaps[i] == null) { continue; }
-            var end = [steps, cal];
-            for (var j = i + 1; j <= h; j++) {
-                if (snaps[j] != null) { end = snaps[j]; break; }
-            }
-            var a = snaps[i] as Array;
-            var e = end as Array;
+        for (var i = 0; i <= h; i++) { out[i] = [0, 0]; }
+        var p = 0;
+        while (p <= h) {
+            if (snaps[p] == null) { p++; continue; }
+            // The next snapshot, or "now" if this is the latest.
+            var j = p + 1;
+            while (j <= h && snaps[j] == null) { j++; }
+            var a = snaps[p] as Array;
+            var e = (j <= h) ? snaps[j] as Array : [steps, total, now];
             var ds = (e[0] as Number) - (a[0] as Number);
-            var dc = (e[1] as Number) - (a[1] as Number);
-            out[i] = [ds < 0 ? 0 : ds, dc < 0 ? 0 : dc];
+            var dcal = ((e[1] as Number) - (a[1] as Number) - perSec * ((e[2] as Number) - (a[2] as Number))).toNumber();
+            if (ds < 0) { ds = 0; }
+            if (dcal < 0) { dcal = 0; }
+            // Spread over hours p..j-1 by heart rate, keeping the totals exact.
+            var wsum = 0.0;
+            var ws = new [j - p];
+            for (var k = p; k < j; k++) { ws[k - p] = hourWeight(k, midnight, now); wsum += ws[k - p] as Float; }
+            var accW = 0.0;
+            var gaveS = 0;
+            var gaveC = 0;
+            for (var k = p; k < j; k++) {
+                accW += ws[k - p] as Float;
+                var upS = (ds * accW / wsum).toNumber();
+                var upC = (dcal * accW / wsum).toNumber();
+                if (k == j - 1) { upS = ds; upC = dcal; }
+                out[k] = [upS - gaveS, upC - gaveC];
+                gaveS = upS;
+                gaveC = upC;
+            }
+            p = j;
         }
         return out;
     }
@@ -274,7 +327,7 @@ class SonarView extends WatchUi.WatchFace {
         var steps = (am.steps == null) ? 0 : am.steps as Number;
         var calN = Data.activeCalories();
         var cal = (calN == null) ? 0 : calN;
-        drawLife(dc, f, now, steps, cal);
+        drawLife(dc, f, now, steps, cal, am.calories == null ? 0 : am.calories as Number);
 
         drawBobber(dc, f, cal >= CAL_GOAL);
 
@@ -305,8 +358,8 @@ class SonarView extends WatchUi.WatchFace {
     }
 
     // Bait balls for steps, then fish arches for calories, hour by hour.
-    private function drawLife(dc as Graphics.Dc, f as Fonts, now as Number, steps as Number, cal as Number) as Void {
-        var hrs = hourly(steps, cal);
+    private function drawLife(dc as Graphics.Dc, f as Fonts, now as Number, steps as Number, cal as Number, total as Number) as Void {
+        var hrs = hourly(steps, total, now);
         var midnight = Time.today().value();
         var g = Gregorian.info(Time.now(), Time.FORMAT_SHORT);
         var curH = g.hour as Number;

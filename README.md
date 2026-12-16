@@ -20,7 +20,7 @@ Touch and hold any reading to open the matching Garmin widget (weather, heart ra
 
 **Ring colors that mean something (Daily).** Body Battery is green over 80, amber from 25 to 80, red under 25. Steps and calories turn into a full green ring at goal. Battery is green above 50%, amber with 3+ days left, red under 3 days.
 
-**Sonar keeps its own history.** Garmin only gives watch faces running daily totals, so Sonar snapshots steps and calories at the top of each hour to place fish and bait in the hour they happened. Missing heart rate history is drawn as a faint dotted bottom instead of invented data.
+**Sonar keeps its own history.** Garmin only gives watch faces running daily totals, so Sonar snapshots steps and total calories each hour to place fish and bait in the hour they happened. When another face was on and Sonar missed some hours, that stretch's activity is spread across those hours by heart rate, so a workout still lands roughly where it happened. Missing heart rate history is drawn as a faint dotted bottom instead of invented data.
 
 **Seconds without killing the battery.** The seconds redraw every second in low-power mode through a clipped partial update, so only that small box is touched.
 
