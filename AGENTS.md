@@ -19,7 +19,7 @@ This file is for AI coding agents (Claude Code, Codex, Cursor and similar) helpi
 
 ## Rules
 
-- **Never commit the signing key** (`*.der`, `*.pem`). Keep using the same key so new builds replace the installed faces instead of being rejected.
+- **Never commit the signing key** (`*.der`, `*.pem`). It's the developer's private signature. Keep using the same key between builds; the Connect IQ Store requires updates to be signed with the original key.
 - **Don't upload or redistribute the Connect IQ SDK.** Garmin's license forbids it, so build on the person's own machine.
 - **Fonts are generated.** If you change font sizes or the clock weight, run `python3 tools/gen_fonts.py` (needs Pillow) rather than editing `shared/resources/fonts` by hand. It also rewrites `shared/source/FontMetrics.mc`.
 - **Keep all drawing hard-edged.** The fēnix 7's screen only has 64 colors, so anti-aliased text and shapes look smudgy. Don't turn on anti-aliasing.
