@@ -31,6 +31,12 @@ class SonarView extends WatchUi.WatchFace {
     private const FLOOR = 220;
     private const WINDOW = 32400;    // 9 hours on screen
     private const CLOCK_TOP = 38;
+    // Work caps. Watch faces get a small time budget per draw and the watch
+    // kills a face that runs over (that's what crashed after a long workout,
+    // when heart rate history is recorded every second).
+    private const MAX_SAMPLES = 600;
+    private const MAX_FISH = 18;
+    private const MAX_TRIES = 30;
 
     private const LBLUE = 0x00AAFF;
     private const BLUE = 0x0055FF;
@@ -84,10 +90,12 @@ class SonarView extends WatchUi.WatchFace {
         if ((Toybox has :SensorHistory) && (SensorHistory has :getHeartRateHistory)) {
             var it = SensorHistory.getHeartRateHistory({
                 :period => new Time.Duration(WINDOW),
-                :order => SensorHistory.ORDER_OLDEST_FIRST
+                :order => SensorHistory.ORDER_NEWEST_FIRST
             });
             var s = it.next();
-            while (s != null) {
+            var seen = 0;
+            while (s != null && seen < MAX_SAMPLES) {
+                seen++;
                 if (s.data != null && s.when != null && (s.data as Number) < 255) {
                     var i = ((s.when.value() - (now - WINDOW)) * n) / WINDOW;
                     if (i >= 0 && i < n) {
@@ -100,9 +108,11 @@ class SonarView extends WatchUi.WatchFace {
         }
         // The activity monitor's own heart rate log can reach further back.
         if (ActivityMonitor has :getHeartRateHistory) {
-            var it2 = ActivityMonitor.getHeartRateHistory(new Time.Duration(WINDOW), false);
+            var it2 = ActivityMonitor.getHeartRateHistory(new Time.Duration(WINDOW), true);
             var s2 = it2.next();
-            while (s2 != null) {
+            var seen2 = 0;
+            while (s2 != null && seen2 < MAX_SAMPLES) {
+                seen2++;
                 if (s2.heartRate != ActivityMonitor.INVALID_HR_SAMPLE && s2.when != null) {
                     var i = ((s2.when.value() - (now - WINDOW)) * n) / WINDOW;
                     if (i >= 0 && i < n && counts[i] == null) {
@@ -152,25 +162,31 @@ class SonarView extends WatchUi.WatchFace {
     // When Sonar wasn't running for a while (another face was on), the activity
     // from that stretch is spread over its hours, weighted by heart rate.
 
-    // How active hour k of today looked, from the heart rate on screen.
-    private function hourWeight(k as Number, midnight as Number, now as Number) as Float {
-        var vals = _hrVals;
-        if (vals == null) { return 1.0; }
-        var n = (vals as Array).size();
-        var t0 = midnight + k * 3600;
-        var tot = 0.0;
-        var cnt = 0;
+    // How active each hour of today looked, from the heart rate on screen.
+    // One pass over the columns; hours with no heart rate get the average.
+    private function hourWeights(midnight as Number, now as Number) as Array {
+        var tot = new [24];
+        var cnt = new [24];
+        for (var k = 0; k < 24; k++) { tot[k] = 0.0; cnt[k] = 0; }
         var all = 0.0;
         var allCnt = 0;
-        for (var c = _firstCol; c < n; c++) {
-            var hr = (vals as Array)[c] as Number;
-            var w = (hr > 60 ? hr - 60 : 0) + 2.0;
-            all += w; allCnt++;
-            var t = now - WINDOW + (c * WINDOW) / n;
-            if (t >= t0 && t < t0 + 3600) { tot += w; cnt++; }
+        var vals = _hrVals;
+        if (vals != null) {
+            var n = (vals as Array).size();
+            for (var c = _firstCol; c < n; c++) {
+                var hr = (vals as Array)[c] as Number;
+                var w = (hr > 60 ? hr - 60 : 0) + 2.0;
+                var k = (now - WINDOW + (c * WINDOW) / n - midnight) / 3600;
+                all += w; allCnt++;
+                if (k >= 0 && k < 24) { tot[k] = (tot[k] as Float) + w; cnt[k] = (cnt[k] as Number) + 1; }
+            }
         }
-        if (cnt > 0) { return tot / cnt; }
-        return allCnt > 0 ? all / allCnt : 1.0;     // no heart rate for that hour: assume an average hour
+        var avg = allCnt > 0 ? all / allCnt : 1.0;
+        var out = new [24];
+        for (var k = 0; k < 24; k++) {
+            out[k] = (cnt[k] as Number) > 0 ? (tot[k] as Float) / (cnt[k] as Number) : avg;
+        }
+        return out;
     }
 
     // Returns [[steps, activeCal], ...] for hours 0..23 of today (null after now).
@@ -194,6 +210,7 @@ class SonarView extends WatchUi.WatchFace {
         var rate = Data.restingPerDay(total, now - midnight);
         var perSec = rate == null ? 0.0 : (rate as Float) / 86400.0;
 
+        var hw = hourWeights(midnight, now);
         var out = new [24];
         for (var i = 0; i <= h; i++) { out[i] = [0, 0]; }
         var p = 0;
@@ -211,7 +228,7 @@ class SonarView extends WatchUi.WatchFace {
             // Spread over hours p..j-1 by heart rate, keeping the totals exact.
             var wsum = 0.0;
             var ws = new [j - p];
-            for (var k = p; k < j; k++) { ws[k - p] = hourWeight(k, midnight, now); wsum += ws[k - p] as Float; }
+            for (var k = p; k < j; k++) { ws[k - p] = hw[k] as Float; wsum += ws[k - p] as Float; }
             var accW = 0.0;
             var gaveS = 0;
             var gaveC = 0;
@@ -385,7 +402,7 @@ class SonarView extends WatchUi.WatchFace {
             var cy = fl - 10 - rnd(11);
             var rx = 4 + n / 300; if (rx > 14) { rx = 14; }
             var ry = 2 + n / 700; if (ry > 6) { ry = 6; }
-            var dots = n / 36; if (dots > 70) { dots = 70; }
+            var dots = n / 50; if (dots > 40) { dots = 40; }
             for (var i = 0; i < dots; i++) {
                 var a = rnd(628) / 100.0;
                 var r = Math.sqrt(rnd(1000) / 1000.0);
@@ -427,11 +444,12 @@ class SonarView extends WatchUi.WatchFace {
         for (var h = 0; h <= curH; h++) {
             if (cx[h] == null) { continue; }
             for (var k = 0; k < (counts[h] as Number); k++) {
+                if (placed.size() >= MAX_FISH) { break; }
                 _seed = day * 1009 + h * 53 + k * 7 + 1;
                 var x = 0;
                 var y = 0;
-                for (var t = 0; t < 300; t++) {
-                    var spread = t < 60 ? 9 : 9 + (t - 60) / 4;
+                for (var t = 0; t < MAX_TRIES; t++) {
+                    var spread = 9 + t;
                     x = (cx[h] as Number) + rnd(2 * spread + 1) - spread;
                     if (x < X0 + 6) { x = X0 + 6; }
                     if (x > XN - 8) { x = XN - 8; }

@@ -224,14 +224,18 @@ module Data {
         if (!((Toybox has :SensorHistory) && (SensorHistory has :getPressureHistory))) { return null; }
         var it = SensorHistory.getPressureHistory({
             :period => new Time.Duration(12 * 3600),
-            :order => SensorHistory.ORDER_OLDEST_FIRST
+            :order => SensorHistory.ORDER_NEWEST_FIRST
         });
         var now = Time.now().value();
         var start = now - 12 * 3600;
         var sums = new [24];
         var counts = new [24];
         var s = it.next();
-        while (s != null) {
+        var seen = 0;
+        // Capped: during activities the barometer logs far more often, and a
+        // watch face that runs too long gets shut down.
+        while (s != null && seen < 800) {
+            seen++;
             if (s.data != null && s.when != null) {
                 var idx = ((s.when.value() - start) * 24) / (12 * 3600);
                 if (idx >= 0 && idx < 24) {
