@@ -26,6 +26,8 @@ Touch and hold any reading to open the matching Garmin widget (weather, heart ra
 
 ## Build
 
+Setting this up with an AI coding agent? Point it at [AGENTS.md](AGENTS.md).
+
 Requirements: the Connect IQ SDK (installed with Garmin's SDK Manager), the fēnix 7 device files, and Java.
 
 ```sh
