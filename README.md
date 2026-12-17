@@ -8,7 +8,7 @@ Three custom Connect IQ watch faces for the Garmin fēnix 7 (47mm, 260×260 MIP 
 |---|---|---|
 | **Daily** | Everyday wear | Date; weather, next sunrise or sunset, heart rate; clock with seconds; four rings (Body Battery, steps, active calories, battery days left); the day's high and low |
 | **Field** | Fishing, camping, hiking | Date; weather with high, low and rain chance; clock; the day's sun curve with sunrise, daylight left and sunset; sea-level pressure with its 12-hour trend; wind and moon phase |
-| **Sonar** | Fun | The last 9 hours as a fish-finder screen. The bottom is your heart rate, each fish is active calories, bait balls are steps, and the bobber goes under when you hit 500 active calories |
+| **Sonar** | Fun | Your recent hours as a fish-finder screen (as far back as the watch keeps heart rate, up to 9 hours). The bottom is your heart rate, each fish is active calories, bait balls are steps, and the bobber goes under when you hit 500 active calories |
 
 Touch and hold any reading to open the matching Garmin widget (weather, heart rate, Body Battery, steps, calories, battery, sunrise/sunset, barometer, calendar).
 
@@ -20,7 +20,7 @@ Touch and hold any reading to open the matching Garmin widget (weather, heart ra
 
 **Ring colors that mean something (Daily).** Body Battery is green over 80, amber from 25 to 80, red under 25. Steps and calories turn into a full green ring at goal. Battery is green above 50%, amber with 3+ days left, red under 3 days.
 
-**Sonar keeps its own history.** Garmin only gives watch faces running daily totals, so Sonar snapshots steps and total calories each hour to place fish and bait in the hour they happened. When another face was on and Sonar missed some hours, that stretch's activity is spread across those hours by heart rate, so a workout still lands roughly where it happened. Missing heart rate history is drawn as a faint dotted bottom instead of invented data.
+**Sonar keeps its own history.** Garmin only gives watch faces running daily totals, so Sonar snapshots steps and total calories each hour to place fish and bait in the hour they happened. When another face was on and Sonar missed some hours, that stretch's activity is spread across those hours by heart rate, so a workout still lands roughly where it happened. The watch only keeps a few hours of heart rate history, so the screen's time span matches however far back that history goes and the bottom always runs edge to edge.
 
 **Seconds without killing the battery.** The seconds redraw every second in low-power mode through a clipped partial update, so only that small box is touched.
 

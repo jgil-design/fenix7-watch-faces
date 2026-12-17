@@ -29,7 +29,9 @@ class SonarView extends WatchUi.WatchFace {
     private const XN = 212;          // "now" column
     private const SURF = 94;
     private const FLOOR = 220;
-    private const WINDOW = 32400;    // 9 hours on screen
+    private const MAX_WINDOW = 32400; // at most 9 hours on screen
+    private const MIN_WINDOW = 7200;  // at least 2 hours
+    private var _window = 32400;      // set from how far back heart rate history goes
     private const CLOCK_TOP = 38;
     // Work caps. Watch faces get a small time budget per draw and the watch
     // kills a face that runs over (that's what crashed after a long workout,
@@ -78,18 +80,24 @@ class SonarView extends WatchUi.WatchFace {
     }
 
     private function xForTime(t as Number, now as Number) as Number {
-        return XN - ((now - t) * (XN - X0)) / WINDOW;
+        return XN - ((now - t) * (XN - X0)) / _window;
     }
 
     // ---- heart rate contour, rebuilt every 5 minutes ----
 
+    // The watch only keeps a few hours of heart rate history (about 5.5 on a
+    // fenix 7), so the screen covers exactly as far back as that history goes,
+    // between MIN_WINDOW and MAX_WINDOW, and the bottom always runs edge to edge.
+    // Readings are first binned by minute, then minutes are averaged into columns.
     private function buildContour(now as Number) as Void {
         var n = XN - X0;
-        var sums = new [n];
-        var counts = new [n];
+        var mins = MAX_WINDOW / 60;
+        var msum = new [mins];
+        var mcnt = new [mins];
+        var oldest = -1;
         if ((Toybox has :SensorHistory) && (SensorHistory has :getHeartRateHistory)) {
             var it = SensorHistory.getHeartRateHistory({
-                :period => new Time.Duration(WINDOW),
+                :period => new Time.Duration(MAX_WINDOW),
                 :order => SensorHistory.ORDER_NEWEST_FIRST
             });
             var s = it.next();
@@ -97,30 +105,49 @@ class SonarView extends WatchUi.WatchFace {
             while (s != null && seen < MAX_SAMPLES) {
                 seen++;
                 if (s.data != null && s.when != null && (s.data as Number) < 255) {
-                    var i = ((s.when.value() - (now - WINDOW)) * n) / WINDOW;
-                    if (i >= 0 && i < n) {
-                        sums[i] = (sums[i] == null ? 0 : sums[i]) + (s.data as Number);
-                        counts[i] = (counts[i] == null ? 0 : counts[i]) + 1;
+                    var m = (now - s.when.value()) / 60;
+                    if (m >= 0 && m < mins) {
+                        msum[m] = (msum[m] == null ? 0 : msum[m]) + (s.data as Number);
+                        mcnt[m] = (mcnt[m] == null ? 0 : mcnt[m]) + 1;
+                        if (m > oldest) { oldest = m; }
                     }
                 }
                 s = it.next();
             }
         }
-        // The activity monitor's own heart rate log can reach further back.
+        // The activity monitor's own heart rate log fills minutes the first missed.
         if (ActivityMonitor has :getHeartRateHistory) {
-            var it2 = ActivityMonitor.getHeartRateHistory(new Time.Duration(WINDOW), true);
+            var it2 = ActivityMonitor.getHeartRateHistory(new Time.Duration(MAX_WINDOW), true);
             var s2 = it2.next();
             var seen2 = 0;
             while (s2 != null && seen2 < MAX_SAMPLES) {
                 seen2++;
                 if (s2.heartRate != ActivityMonitor.INVALID_HR_SAMPLE && s2.when != null) {
-                    var i = ((s2.when.value() - (now - WINDOW)) * n) / WINDOW;
-                    if (i >= 0 && i < n && counts[i] == null) {
-                        sums[i] = s2.heartRate;
-                        counts[i] = 1;
+                    var m = (now - s2.when.value()) / 60;
+                    if (m >= 0 && m < mins && mcnt[m] == null) {
+                        msum[m] = s2.heartRate;
+                        mcnt[m] = 1;
+                        if (m > oldest) { oldest = m; }
                     }
                 }
                 s2 = it2.next();
+            }
+        }
+        var w = oldest < 0 ? MAX_WINDOW : (oldest + 1) * 60;
+        if (w < MIN_WINDOW) { w = MIN_WINDOW; }
+        if (w > MAX_WINDOW) { w = MAX_WINDOW; }
+        _window = w;
+        // Column c covers minutes-ago from w*(n-c)/n down to w*(n-c-1)/n.
+        var sums = new [n];
+        var counts = new [n];
+        for (var c = 0; c < n; c++) {
+            var mHi = (w * (n - c)) / n / 60;
+            var mLo = (w * (n - c - 1)) / n / 60;
+            for (var m = mLo; m < mHi && m < mins; m++) {
+                if (mcnt[m] != null) {
+                    sums[c] = (sums[c] == null ? 0 : sums[c]) + (msum[m] as Number);
+                    counts[c] = (counts[c] == null ? 0 : counts[c]) + (mcnt[m] as Number);
+                }
             }
         }
         // Fill gaps with the last known reading; lead-in uses the first one.
@@ -176,7 +203,7 @@ class SonarView extends WatchUi.WatchFace {
             for (var c = _firstCol; c < n; c++) {
                 var hr = (vals as Array)[c] as Number;
                 var w = (hr > 60 ? hr - 60 : 0) + 2.0;
-                var k = (now - WINDOW + (c * WINDOW) / n - midnight) / 3600;
+                var k = (now - _window + (c * _window) / n - midnight) / 3600;
                 all += w; allCnt++;
                 if (k >= 0 && k < 24) { tot[k] = (tot[k] as Float) + w; cnt[k] = (cnt[k] as Number) + 1; }
             }
@@ -307,7 +334,7 @@ class SonarView extends WatchUi.WatchFace {
         // Hour labels every 3 hours (12A, 3A, 6A ...) floating in the dark blue.
         var t = Time.today().value() - 86400;
         while (t <= now) {
-            if (t > now - WINDOW) {
+            if (t > now - _window) {
                 var x = xForTime(t, now);
                 if (x - 11 > X0 && x + 11 < XN && x - X0 >= _firstCol) {
                     var hr24 = ((t - (Time.today().value() - 86400)) / 3600) % 24;
