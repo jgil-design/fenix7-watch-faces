@@ -36,7 +36,7 @@ Requirements: the Connect IQ SDK (installed with Garmin's SDK Manager), the fēn
 
 This builds `bin/Daily.prg`, `bin/Field.prg` and `bin/Sonar.prg`. Copy them to `GARMIN/Apps` on the watch (on a Mac, [OpenMTP](https://openmtp.ganeshrvel.com/) works) and pick the face on the watch.
 
-The signing key defaults to `~/Downloads/watchface-key.der` (or set `WATCHFACE_KEY`). Keep the same key between builds so updates replace the installed face. Never commit it.
+The signing key lives in a `keys` folder next to the project (`../keys/watchface-key.der`), outside the repo so it can't be committed or shared by accident. Set `WATCHFACE_KEY` to use another path. `build.sh` creates one there if none exists. Keep using the same key between builds, and never commit it.
 
 To regenerate the bitmap fonts after changing sizes or the clock weight:
 

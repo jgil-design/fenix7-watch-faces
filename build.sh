@@ -1,11 +1,19 @@
 #!/bin/bash
 # Builds all three faces into ./bin with the newest Connect IQ SDK installed
-# by the SDK Manager. Signing key: $WATCHFACE_KEY, or ~/Downloads/watchface-key.der.
-# A new key is generated there if none exists (keep it out of git).
+# by the SDK Manager.
+# Signing key, first one found: $WATCHFACE_KEY, ../keys/watchface-key.der (a keys
+# folder next to this project), ~/Downloads/watchface-key.der. If none exists, a
+# new one is created in ../keys. Keep it out of git and keep using the same one.
 set -e
 cd "$(dirname "$0")"
 SDK="$(ls -d ~/Library/Application\ Support/Garmin/ConnectIQ/Sdks/*/ | sort | tail -1)"
-KEY="${WATCHFACE_KEY:-$HOME/Downloads/watchface-key.der}"
+KEYS_DIR="$(cd .. && pwd)/keys"
+if [ -n "$WATCHFACE_KEY" ]; then KEY="$WATCHFACE_KEY"
+elif [ -f "$KEYS_DIR/watchface-key.der" ]; then KEY="$KEYS_DIR/watchface-key.der"
+elif [ -f "$HOME/Downloads/watchface-key.der" ]; then KEY="$HOME/Downloads/watchface-key.der"
+else KEY="$KEYS_DIR/watchface-key.der"; mkdir -p "$KEYS_DIR"
+fi
+echo "Using key: $KEY"
 DEVICE="${DEVICE:-fenix7}"
 echo "Using SDK: $SDK"
 if [ ! -f "$KEY" ]; then
