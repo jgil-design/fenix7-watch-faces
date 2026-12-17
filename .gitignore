@@ -11,3 +11,6 @@ bin/
 # Editor / OS
 .DS_Store
 .vscode/
+
+# Crash logs copied off the watch
+CIQ_LOG*
