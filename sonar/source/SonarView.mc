@@ -84,6 +84,21 @@ class SonarView extends WatchUi.WatchFace {
         return XN - ((now - t) * (XN - X0)) / _window;
     }
 
+    // Whether an hour label at time t fits on screen with room to read.
+    private function labelFits(t as Number, now as Number) as Boolean {
+        if (t <= now - _window || t > now) { return false; }
+        var x = xForTime(t, now);
+        return x - 11 > X0 && x + 11 < XN && x - X0 >= _firstCol;
+    }
+
+    private function labelCount(day0 as Number, step as Number, now as Number) as Number {
+        var n = 0;
+        for (var t = day0; t <= now; t += step) {
+            if (labelFits(t, now)) { n++; }
+        }
+        return n;
+    }
+
     // ---- heart rate contour, rebuilt every 5 minutes ----
 
     // The watch only keeps a few hours of heart rate history (about 5.5 on a
@@ -121,7 +136,7 @@ class SonarView extends WatchUi.WatchFace {
             var it2 = ActivityMonitor.getHeartRateHistory(new Time.Duration(MAX_WINDOW), true);
             var s2 = it2.next();
             var seen2 = 0;
-            while (s2 != null && seen2 < MAX_SAMPLES) {
+            while (s2 != null && seen2 < 2 * MAX_SAMPLES) {
                 seen2++;
                 if (s2.heartRate != ActivityMonitor.INVALID_HR_SAMPLE && s2.when != null) {
                     var m = (now - s2.when.value()) / 60;
@@ -332,19 +347,24 @@ class SonarView extends WatchUi.WatchFace {
             dc.drawLine(x, y + 14, x, FLOOR);
         }
 
-        // Hour labels every 3 hours (12A, 3A, 6A ...) floating in the dark blue.
-        var t = Time.today().value() - 86400;
+        // Hour labels floating in the dark blue, every 3 hours when that shows at
+        // least two, otherwise every 2, otherwise every hour.
+        var day0 = Time.today().value() - 86400;
+        var steps = [3, 2, 1];
+        var step = 1;
+        for (var si = 0; si < 3; si++) {
+            if (labelCount(day0, (steps[si] as Number) * 3600, now) >= 2) { step = steps[si] as Number; break; }
+        }
+        var t = day0;
         while (t <= now) {
-            if (t > now - _window) {
+            if (labelFits(t, now)) {
                 var x = xForTime(t, now);
-                if (x - 11 > X0 && x + 11 < XN && x - X0 >= _firstCol) {
-                    var hr24 = ((t - (Time.today().value() - 86400)) / 3600) % 24;
-                    var h12 = hr24 % 12;
-                    var lab = (h12 == 0 ? 12 : h12).toString() + (hr24 < 12 ? "A" : "P");
-                    Draw.s(dc, f, x, FLOOR - 6, lab, LBLUE, Graphics.TEXT_JUSTIFY_CENTER);
-                }
+                var hr24 = ((t - day0) / 3600) % 24;
+                var h12 = hr24 % 12;
+                var lab = (h12 == 0 ? 12 : h12).toString() + (hr24 < 12 ? "A" : "P");
+                Draw.s(dc, f, x, FLOOR - 6, lab, LBLUE, Graphics.TEXT_JUSTIFY_CENTER);
             }
-            t += 3 * 3600;
+            t += step * 3600;
         }
 
         // Ping column at "now"
