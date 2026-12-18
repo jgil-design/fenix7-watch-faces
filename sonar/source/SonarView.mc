@@ -350,10 +350,10 @@ class SonarView extends WatchUi.WatchFace {
         // Hour labels floating in the dark blue, every 3 hours when that shows at
         // least two, otherwise every 2, otherwise every hour.
         var day0 = Time.today().value() - 86400;
-        var steps = [3, 2, 1];
+        var spacings = [3, 2, 1];
         var step = 1;
         for (var si = 0; si < 3; si++) {
-            if (labelCount(day0, (steps[si] as Number) * 3600, now) >= 2) { step = steps[si] as Number; break; }
+            if (labelCount(day0, (spacings[si] as Number) * 3600, now) >= 2) { step = spacings[si] as Number; break; }
         }
         var t = day0;
         while (t <= now) {
