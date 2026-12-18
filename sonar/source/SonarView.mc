@@ -36,9 +36,10 @@ class SonarView extends WatchUi.WatchFace {
     // Work caps. Watch faces get a small time budget per draw and the watch
     // kills a face that runs over (that's what crashed after a long workout,
     // when heart rate history is recorded every second).
-    private const MAX_SAMPLES = 600;
+    private const MAX_SAMPLES = 300;
     private const MAX_FISH = 18;
-    private const MAX_TRIES = 30;
+    private const CELL_W = 20;       // fish slot size
+    private const CELL_H = 13;
 
     private const LBLUE = 0x00AAFF;
     private const BLUE = 0x0055FF;
@@ -301,7 +302,7 @@ class SonarView extends WatchUi.WatchFace {
         // Surface clutter
         _seed = 77;
         for (var x = X0; x < XN; x++) {
-            for (var y = SURF; y < SURF + 5; y++) {
+            for (var y = SURF; y < SURF + 3; y++) {
                 var p = rnd(100);
                 if (p < (y < SURF + 2 ? 35 : 10)) {
                     dc.setColor(y > SURF + 1 ? DBLUE : LBLUE, Graphics.COLOR_TRANSPARENT);
@@ -468,37 +469,49 @@ class SonarView extends WatchUi.WatchFace {
             placed.add([bx + 8, by]);
             counts[best] = (counts[best] as Number) - 1;
         }
+        // Fish go into a coarse grid of slots (one fish per slot), searching
+        // outward from their hour's column. The work is bounded by the slot
+        // count no matter how many fish there are, which keeps the face inside
+        // the watch's time limit even when an hour is crowded.
+        var gw = (XN - X0) / CELL_W;
+        var y0 = SURF + 24;
+        var gh = (FLOOR - 30 - y0) / CELL_H;
+        var taken = new [gw * gh];
+        for (var gy = 0; gy < gh; gy++) {
+            for (var gx = 0; gx < gw; gx++) {
+                var x = X0 + gx * CELL_W + CELL_W / 2;
+                var y = y0 + gy * CELL_H;
+                var blocked = y + 6 > floorAt(x) - 14                       // too close to the bottom
+                    || (x < 70 && y < 150)                                   // BPM readout
+                    || (x > XN - 22 && y < SURF + 40);                       // bobber line
+                if (tag != null && x >= (tag[0] as Number) - 12 && x <= (tag[2] as Number) + 12
+                    && y >= (tag[1] as Number) - 8 && y <= (tag[3] as Number) + 8) { blocked = true; }
+                taken[gy * gw + gx] = blocked;
+            }
+        }
+        var drawn = placed.size();
         for (var h = 0; h <= curH; h++) {
             if (cx[h] == null) { continue; }
-            for (var k = 0; k < (counts[h] as Number); k++) {
-                if (placed.size() >= MAX_FISH) { break; }
+            var home = ((cx[h] as Number) - X0) / CELL_W;
+            if (home >= gw) { home = gw - 1; }
+            for (var k = 0; k < (counts[h] as Number) && drawn < MAX_FISH; k++) {
                 _seed = day * 1009 + h * 53 + k * 7 + 1;
-                var x = 0;
-                var y = 0;
-                for (var t = 0; t < MAX_TRIES; t++) {
-                    var spread = 9 + t;
-                    x = (cx[h] as Number) + rnd(2 * spread + 1) - spread;
-                    if (x < X0 + 6) { x = X0 + 6; }
-                    if (x > XN - 8) { x = XN - 8; }
-                    var lo = SURF + 24;
-                    var hi = floorAt(x) - 22;
-                    if (hi < lo + 2) { hi = lo + 2; }
-                    y = lo + rnd(hi - lo + 1);
-                    if (x < 66 && y < 150) { continue; }
-                    if (x > XN - 18 && y < SURF + 36) { continue; }
-                    if (tag != null && x >= (tag[0] as Number) - 10 && x <= (tag[2] as Number) + 10
-                        && y >= (tag[1] as Number) - 6 && y <= (tag[3] as Number) + 6) { continue; }
-                    var ok = true;
-                    for (var p = 0; p < placed.size(); p++) {
-                        var q = placed[p] as Array;
-                        var dx = x - (q[0] as Number);
-                        var dy = y - (q[1] as Number);
-                        if (dx.abs() <= 19 && dy.abs() <= 11) { ok = false; break; }
+                var r0 = rnd(gh);
+                var found = -1;
+                for (var d = 0; d < 2 * gw && found < 0; d++) {
+                    var gx = home + ((d % 2 == 0) ? d / 2 : -(d + 1) / 2);   // 0, -1, +1, -2, +2 ...
+                    if (gx < 0 || gx >= gw) { continue; }
+                    for (var r = 0; r < gh; r++) {
+                        var idx = ((r0 + r) % gh) * gw + gx;
+                        if (taken[idx] != true) { found = idx; break; }
                     }
-                    if (ok) { break; }
                 }
-                placed.add([x, y]);
-                arch(dc, x, y, false);
+                if (found < 0) { break; }                              // screen is full
+                taken[found] = true;
+                drawn++;
+                var fx = X0 + (found % gw) * CELL_W + CELL_W / 2 + rnd(5) - 2;
+                var fy = y0 + (found / gw) * CELL_H + rnd(3);
+                arch(dc, fx, fy, false);
             }
         }
         if (tag != null) {
