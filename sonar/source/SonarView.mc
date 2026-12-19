@@ -42,6 +42,7 @@ class SonarView extends WatchUi.WatchFace {
     private var _scene = null;       // off-screen picture of everything under the water
     private var _phase = 0;          // 0 idle, 1-4 rebuild steps
     private var _sceneAt = 0;
+    private var _drawn = false;      // the scene picture holds the current layout
     private var _sceneFish = -1;
     private var _sceneHour = -1;
     private var _msum = null;        // step 1 output: heart rate per minute ago
@@ -87,6 +88,7 @@ class SonarView extends WatchUi.WatchFace {
             unit[i] = [Math.cos(a) * r, Math.sin(a) * r];
         }
         _unit = unit;
+        restore();
     }
 
     function regions() as Array {
@@ -351,6 +353,33 @@ class SonarView extends WatchUi.WatchFace {
         return new Graphics.BufferedBitmap(opts);
     }
 
+    // True when the watch has reclaimed the picture's memory.
+    private function sceneLost() as Boolean {
+        return _scene != null && (_scene has :get) && _scene.get() == null;
+    }
+
+    // The layout is saved so that coming back to the face (which restarts it)
+    // can redraw the last picture at once instead of rebuilding from scratch.
+    private function save() as Void {
+        Application.Storage.setValue("sonarScene",
+            [_ys, _firstCol, _window, _layout, _sceneAt, _sceneFish, _sceneHour]);
+    }
+
+    private function restore() as Void {
+        var v = Application.Storage.getValue("sonarScene");
+        if (!(v instanceof Array) || (v as Array).size() != 7) { return; }
+        var a = v as Array;
+        var at = a[4];
+        if (!(at instanceof Number) || Time.now().value() - (at as Number) > 3600) { return; }
+        _ys = a[0];
+        _firstCol = a[1];
+        _window = a[2];
+        _layout = a[3];
+        _sceneAt = at as Number;
+        _sceneFish = a[5];
+        _sceneHour = a[6];
+    }
+
     // The scene's drawing surface, or null if the watch reclaimed it.
     private function sceneDc() {
         if (_scene == null) { _scene = newScene(); }
@@ -590,11 +619,19 @@ class SonarView extends WatchUi.WatchFace {
         var cal = (calN == null) ? 0 : calN;
         var hourNow = System.getClockTime().hour;
 
-        // At most one rebuild step per redraw.
-        if (_phase == 0 && (_sceneAt == 0 || now - _sceneAt > REBUILD
-            || fishes(cal) != _sceneFish || hourNow != _sceneHour)) {
+        var stale = _sceneAt == 0 || now - _sceneAt > REBUILD
+            || fishes(cal) != _sceneFish || hourNow != _sceneHour;
+
+        if (_phase == 0 && _layout != null && (!_drawn || sceneLost())) {
+            // Coming back to the face (or the watch reclaimed the picture):
+            // redraw the saved layout right away so nothing flashes. This is
+            // only drawing; the expensive steps are skipped.
+            _drawn = render(f, now);
+            if (stale) { WatchUi.requestUpdate(); }
+        } else if (_phase == 0 && stale) {
             _phase = 1;
         }
+        // At most one rebuild step per redraw.
         if (_phase == 1) {
             readHistory(now);
             _phase = 2;
@@ -608,10 +645,12 @@ class SonarView extends WatchUi.WatchFace {
             _phase = 4;
             WatchUi.requestUpdate();
         } else if (_phase == 4) {
-            if (render(f, now)) {
+            _drawn = render(f, now);
+            if (_drawn) {
                 _sceneAt = now;
                 _sceneFish = fishes(cal);
                 _sceneHour = hourNow;
+                save();
             }
             _phase = 0;
         }
@@ -632,7 +671,7 @@ class SonarView extends WatchUi.WatchFace {
         regions.add([14, 36, 64, 82, Hold.CURRENT_WEATHER]);
 
         // Everything under the water comes from the scene picture.
-        if (_scene != null && _sceneAt > 0) {
+        if (_drawn && _scene != null) {
             dc.drawBitmap(X0, SURF, _scene);
         } else {
             dc.setColor(LBLUE, Graphics.COLOR_TRANSPARENT);
