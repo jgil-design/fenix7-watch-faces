@@ -9,33 +9,59 @@ import Toybox.Time;
 import Toybox.Time.Gregorian;
 import Toybox.WatchUi;
 
-// Sonar: the last 12 hours as a fish-finder screen.
+// Sonar: your recent hours as a fish-finder screen.
 //   Bottom contour  = heart rate (higher HR, shallower water)
 //   Fish arches     = active calories (50 cal each up to 500, then 100 each)
 //   Bait balls      = steps in that hour
 //   Bobber          = goes under with FISH ON at 500 active calories
+//
+// Staying inside the watch's time limit
+// -------------------------------------
+// A watch face gets a small, fixed amount of work per redraw, and the watch
+// shuts it down if it runs over. So everything under the water (bottom, bait,
+// fish, hour labels) is drawn once into an off-screen picture, the "scene", and
+// the normal once-a-minute redraw only pastes that picture in.
+// The scene is rebuilt every 10 minutes, when the hour changes, or when the
+// fish count changes. The rebuild is split into four steps on four separate
+// redraws, so no redraw ever does more than one of them:
+//   1. read heart rate history into minute bins
+//   2. shape the bottom from those bins
+//   3. lay out bait and fish (bounded slot grid)
+//   4. draw the scene picture
+// Until a rebuild finishes, the previous scene stays on screen.
 class SonarView extends WatchUi.WatchFace {
     private var _f;
     private var _secBox = null;
     private var _ys = null;          // contour y per column
-    private var _ysAt = 0;
     private var _firstCol = 0;       // columns left of this have no heart rate history
     private var _hrVals = null;      // heart rate per column, used to spread unknown hours
     private var _regions = [];
     private var _seed = 1;
+
+    // Scene state
+    private var _scene = null;       // off-screen picture of everything under the water
+    private var _phase = 0;          // 0 idle, 1-4 rebuild steps
+    private var _sceneAt = 0;
+    private var _sceneFish = -1;
+    private var _sceneHour = -1;
+    private var _msum = null;        // step 1 output: heart rate per minute ago
+    private var _mcnt = null;
+    private var _oldest = -1;
+    private var _layout = null;      // step 2 output: [bait, fish, tag]
+    private var _unit = null;        // precomputed points on a unit disc, for bait balls
 
     private const CAL_GOAL = 500;
     private const X0 = 8;
     private const XN = 212;          // "now" column
     private const SURF = 94;
     private const FLOOR = 220;
+    private const SCENE_W = 208;     // X0 .. XN + 3 (the ping column)
+    private const SCENE_H = 127;     // SURF .. FLOOR
     private const MAX_WINDOW = 32400; // at most 9 hours on screen
     private const MIN_WINDOW = 7200;  // at least 2 hours
     private var _window = 32400;      // set from how far back heart rate history goes
     private const CLOCK_TOP = 38;
-    // Work caps. Watch faces get a small time budget per draw and the watch
-    // kills a face that runs over (that's what crashed after a long workout,
-    // when heart rate history is recorded every second).
+    private const REBUILD = 600;     // seconds between scene rebuilds
     private const MAX_SAMPLES = 300;
     private const MAX_FISH = 18;
     private const CELL_W = 20;       // fish slot size
@@ -52,6 +78,15 @@ class SonarView extends WatchUi.WatchFace {
 
     function onLayout(dc as Graphics.Dc) as Void {
         _f = new Fonts();
+        // 40 points spread over a unit disc, reused by every bait ball.
+        _seed = 4242;
+        var unit = new [40];
+        for (var i = 0; i < 40; i++) {
+            var a = rnd(628) / 100.0;
+            var r = Math.sqrt(rnd(1000) / 1000.0);
+            unit[i] = [Math.cos(a) * r, Math.sin(a) * r];
+        }
+        _unit = unit;
     }
 
     function regions() as Array {
@@ -104,9 +139,9 @@ class SonarView extends WatchUi.WatchFace {
     // The watch only keeps a few hours of heart rate history (about 5.5 on a
     // fenix 7), so the screen covers exactly as far back as that history goes,
     // between MIN_WINDOW and MAX_WINDOW, and the bottom always runs edge to edge.
+
     // Readings are first binned by minute, then minutes are averaged into columns.
-    private function buildContour(now as Number) as Void {
-        var n = XN - X0;
+    private function readHistory(now as Number) as Void {
         var mins = MAX_WINDOW / 60;
         var msum = new [mins];
         var mcnt = new [mins];
@@ -149,6 +184,18 @@ class SonarView extends WatchUi.WatchFace {
                 s2 = it2.next();
             }
         }
+        _msum = msum;
+        _mcnt = mcnt;
+        _oldest = oldest;
+    }
+
+    // Turns the minute bins into the window, per-column heart rate and contour.
+    private function buildContour(now as Number) as Void {
+        var n = XN - X0;
+        var mins = MAX_WINDOW / 60;
+        var msum = _msum as Array;
+        var mcnt = _mcnt as Array;
+        var oldest = _oldest;
         var w = oldest < 0 ? MAX_WINDOW : (oldest + 1) * 60;
         if (w < MIN_WINDOW) { w = MIN_WINDOW; }
         if (w > MAX_WINDOW) { w = MAX_WINDOW; }
@@ -193,7 +240,8 @@ class SonarView extends WatchUi.WatchFace {
         }
         _ys = ys;
         _hrVals = vals;
-        _ysAt = now;
+        _msum = null;          // free the bins
+        _mcnt = null;
     }
 
     // ---- hourly steps and calories, from snapshots kept in storage ----
@@ -289,13 +337,285 @@ class SonarView extends WatchUi.WatchFace {
         return out;
     }
 
-    // ---- drawing ----
+    // ---- the scene, rebuilt in steps ----
+
+    private function newScene() {
+        var opts = {
+            :width => SCENE_W,
+            :height => SCENE_H,
+            :palette => [C.BLACK, LBLUE, BLUE, DBLUE, C.RED, C.AMBER, YELLOW, C.DARK]
+        };
+        if (Graphics has :createBufferedBitmap) {
+            return Graphics.createBufferedBitmap(opts);
+        }
+        return new Graphics.BufferedBitmap(opts);
+    }
+
+    // The scene's drawing surface, or null if the watch reclaimed it.
+    private function sceneDc() {
+        if (_scene == null) { _scene = newScene(); }
+        var bmp = _scene;
+        if (bmp has :get) {
+            bmp = bmp.get();
+            if (bmp == null) {
+                _scene = newScene();
+                bmp = _scene.get();
+            }
+        }
+        return bmp == null ? null : bmp.getDc();
+    }
+
+    // Step 3: hourly bookkeeping, then where bait and fish go. No drawing.
+    private function layout(dc as Graphics.Dc, f as Fonts, now as Number, steps as Number, total as Number) as Void {
+        var hrs = hourly(steps, total, now);
+        var midnight = Time.today().value();
+        var g = Gregorian.info(Time.now(), Time.FORMAT_SHORT);
+        var curH = g.hour as Number;
+        var day = (g.month as Number) * 32 + (g.day as Number);
+
+        // Where each hour sits on screen (null when it has scrolled off).
+        var cx = new [24];
+        for (var h = 0; h <= curH; h++) {
+            var t0 = midnight + h * 3600;
+            var t1 = (h == curH) ? now : t0 + 3600;
+            var x = xForTime((t0 + t1) / 2, now);
+            if (x >= X0 + 6 && hrs[h] != null) { cx[h] = x; }
+        }
+
+        // Bait balls: [x, y, rx, ry, dots, first unit point, floor y]
+        var bait = [];
+        for (var h = 0; h <= curH; h++) {
+            if (cx[h] == null) { continue; }
+            var n = ((hrs[h] as Array)[0]) as Number;
+            if (n < 300) { continue; }
+            _seed = day * 997 + h * 31 + 5;
+            var x0 = cx[h] as Number;
+            var fl = floorAt(x0);
+            var rx = 4 + n / 300; if (rx > 14) { rx = 14; }
+            var ry = 2 + n / 700; if (ry > 6) { ry = 6; }
+            var dots = n / 50; if (dots > 40) { dots = 40; }
+            bait.add([x0, fl - 10 - rnd(11), rx, ry, dots, rnd(40), fl]);
+        }
+
+        // Fish per hour from the running total, so they add up to the day's count.
+        var counts = new [24];
+        var cum = 0;
+        var best = -1;
+        var bestCal = 0;
+        for (var h = 0; h <= curH; h++) {
+            var c = (hrs[h] == null) ? 0 : ((hrs[h] as Array)[1]) as Number;
+            counts[h] = fishes(cum + c) - fishes(cum);
+            cum += c;
+            if (cx[h] != null && c > bestCal) { bestCal = c; best = h; }
+        }
+
+        // The best hour's fish gets a tag with its calories.
+        var fish = [];
+        var tag = null;
+        if (best >= 0 && (counts[best] as Number) > 0) {
+            var lab = bestCal.toString() + " CAL";
+            var tw = 16 + dc.getTextWidthInPixels(lab, f.s);
+            var bx = (cx[best] as Number) - 8;
+            if (bx > XN - 16 - tw) { bx = XN - 16 - tw; }      // clear of the bobber line
+            if (bx < 72) { bx = 72; }                        // clear of the BPM readout
+            var by = SURF + 34;
+            tag = [bx - 2, by - 16, bx + tw + 2, by - 3, bx, by, lab];
+            fish.add([bx + 8, by, true]);
+            counts[best] = (counts[best] as Number) - 1;
+        }
+
+        // Other fish take slots in a coarse grid, one per slot, searching outward
+        // from their hour. The work is bounded by the number of slots.
+        var gw = (XN - X0) / CELL_W;
+        var y0 = SURF + 24;
+        var gh = (FLOOR - 30 - y0) / CELL_H;
+        var taken = new [gw * gh];
+        for (var gy = 0; gy < gh; gy++) {
+            for (var gx = 0; gx < gw; gx++) {
+                var x = X0 + gx * CELL_W + CELL_W / 2;
+                var y = y0 + gy * CELL_H;
+                var blocked = y + 6 > floorAt(x) - 14              // too close to the bottom
+                    || (x < 70 && y < 150)                          // BPM readout
+                    || (x > XN - 22 && y < SURF + 40);              // bobber line
+                if (tag != null && x >= (tag[0] as Number) - 12 && x <= (tag[2] as Number) + 12
+                    && y >= (tag[1] as Number) - 8 && y <= (tag[3] as Number) + 8) { blocked = true; }
+                taken[gy * gw + gx] = blocked;
+            }
+        }
+        for (var h = 0; h <= curH && fish.size() < MAX_FISH; h++) {
+            if (cx[h] == null) { continue; }
+            var home = ((cx[h] as Number) - X0) / CELL_W;
+            if (home >= gw) { home = gw - 1; }
+            for (var k = 0; k < (counts[h] as Number) && fish.size() < MAX_FISH; k++) {
+                _seed = day * 1009 + h * 53 + k * 7 + 1;
+                var r0 = rnd(gh);
+                var found = -1;
+                for (var d = 0; d < 2 * gw && found < 0; d++) {
+                    var gx = home + ((d % 2 == 0) ? d / 2 : -(d + 1) / 2);   // 0, -1, +1, -2 ...
+                    if (gx < 0 || gx >= gw) { continue; }
+                    for (var r = 0; r < gh; r++) {
+                        var idx = ((r0 + r) % gh) * gw + gx;
+                        if (taken[idx] != true) { found = idx; break; }
+                    }
+                }
+                if (found < 0) { break; }                          // no free slot left
+                taken[found] = true;
+                fish.add([X0 + (found % gw) * CELL_W + CELL_W / 2 + rnd(5) - 2,
+                          y0 + (found / gw) * CELL_H + rnd(3), false]);
+            }
+        }
+        _layout = [bait, fish, tag];
+    }
+
+    // Step 4: draw everything under the water into the scene picture.
+    // Scene coordinates are screen coordinates minus (X0, SURF).
+    private function render(f as Fonts, now as Number) as Boolean {
+        var sd = sceneDc();
+        if (sd == null || _ys == null || _layout == null) { return false; }
+        var dc = sd as Graphics.Dc;
+        dc.setColor(C.BLACK, C.BLACK);
+        dc.clear();
+        var ox = X0;
+        var oy = SURF;
+
+        // Surface clutter
+        _seed = 77;
+        for (var x = X0; x < XN; x++) {
+            for (var y = SURF; y < SURF + 3; y++) {
+                if (rnd(100) < (y < SURF + 2 ? 35 : 10)) {
+                    dc.setColor(y > SURF + 1 ? DBLUE : LBLUE, Graphics.COLOR_TRANSPARENT);
+                    dc.drawPoint(x - ox, y - oy);
+                }
+            }
+        }
+
+        // Bottom
+        for (var x = X0; x < XN; x++) {
+            var y = floorAt(x);
+            if (x - X0 < _firstCol) {
+                if (x % 3 == 0) {
+                    dc.setColor(C.DARK, Graphics.COLOR_TRANSPARENT);
+                    dc.drawPoint(x - ox, y - oy);
+                }
+                continue;
+            }
+            dc.setColor(C.RED, Graphics.COLOR_TRANSPARENT);
+            dc.drawLine(x - ox, y - oy, x - ox, y + 3 - oy);
+            dc.setColor(C.AMBER, Graphics.COLOR_TRANSPARENT);
+            dc.drawLine(x - ox, y + 3 - oy, x - ox, y + 6 - oy);
+            dc.setColor(BLUE, Graphics.COLOR_TRANSPARENT);
+            dc.drawLine(x - ox, y + 6 - oy, x - ox, y + 14 - oy);
+            dc.setColor(DBLUE, Graphics.COLOR_TRANSPARENT);
+            dc.drawLine(x - ox, y + 14 - oy, x - ox, FLOOR - oy);
+        }
+
+        // Ping column at "now"
+        var yb = floorAt(XN - 1);
+        dc.setColor(LBLUE, Graphics.COLOR_TRANSPARENT);
+        dc.fillRectangle(XN + 1 - ox, 0, 3, 4);
+        dc.setColor(C.RED, Graphics.COLOR_TRANSPARENT);
+        dc.fillRectangle(XN + 1 - ox, yb - oy, 3, 3);
+        dc.setColor(C.AMBER, Graphics.COLOR_TRANSPARENT);
+        dc.fillRectangle(XN + 1 - ox, yb + 3 - oy, 3, 3);
+        dc.setColor(DBLUE, Graphics.COLOR_TRANSPARENT);
+        dc.fillRectangle(XN + 1 - ox, yb + 6 - oy, 3, FLOOR - yb - 6);
+
+        // Hour labels: every 3 hours when that shows at least two, else 2, else 1.
+        var day0 = Time.today().value() - 86400;
+        var spacings = [3, 2, 1];
+        var step = 1;
+        for (var si = 0; si < 3; si++) {
+            if (labelCount(day0, (spacings[si] as Number) * 3600, now) >= 2) { step = spacings[si] as Number; break; }
+        }
+        for (var t = day0; t <= now; t += step * 3600) {
+            if (labelFits(t, now)) {
+                var hr24 = ((t - day0) / 3600) % 24;
+                var h12 = hr24 % 12;
+                var lab = (h12 == 0 ? 12 : h12).toString() + (hr24 < 12 ? "A" : "P");
+                Draw.s(dc, f, xForTime(t, now) - ox, FLOOR - 6 - oy, lab, LBLUE, Graphics.TEXT_JUSTIFY_CENTER);
+            }
+        }
+
+        // Bait balls
+        var lay = _layout as Array;
+        var bait = lay[0] as Array;
+        var unit = _unit as Array;
+        for (var i = 0; i < bait.size(); i++) {
+            var b = bait[i] as Array;
+            var x0 = b[0] as Number;
+            var cy = b[1] as Number;
+            var rx = b[2] as Number;
+            var ry = b[3] as Number;
+            var dots = b[4] as Number;
+            var first = b[5] as Number;
+            var fl = b[6] as Number;
+            for (var k = 0; k < dots; k++) {
+                var u = unit[(first + k) % 40] as Array;
+                var px = x0 + ((u[0] as Float) * rx).toNumber();
+                var py = cy + ((u[1] as Float) * ry).toNumber();
+                if (py < fl - 2) {
+                    dc.setColor(k % 5 < 3 ? LBLUE : BLUE, Graphics.COLOR_TRANSPARENT);
+                    dc.drawPoint(px - ox, py - oy);
+                }
+            }
+        }
+
+        // Fish and the best-hour tag
+        var fish = lay[1] as Array;
+        for (var i = 0; i < fish.size(); i++) {
+            var fsh = fish[i] as Array;
+            arch(dc, (fsh[0] as Number) - ox, (fsh[1] as Number) - oy, fsh[2] as Boolean);
+        }
+        var tag = lay[2];
+        if (tag != null) {
+            var tg = tag as Array;
+            Icons.draw(dc, :fish, (tg[4] as Number) - ox, (tg[5] as Number) - 10 - oy, C.AMBER, null);
+            Draw.s(dc, f, (tg[4] as Number) + 17 - ox, (tg[5] as Number) - 10 - oy, tg[6] as String, C.AMBER, Graphics.TEXT_JUSTIFY_LEFT);
+        }
+        return true;
+    }
+
+    // ---- the once-a-minute redraw ----
 
     function onUpdate(dc as Graphics.Dc) as Void {
         var f = _f as Fonts;
         var now = Time.now().value();
         var is24 = Data.is24();
         var regions = [];
+
+        var am = ActivityMonitor.getInfo();
+        var steps = (am.steps == null) ? 0 : am.steps as Number;
+        var total = (am.calories == null) ? 0 : am.calories as Number;
+        var calN = Data.activeCalories();
+        var cal = (calN == null) ? 0 : calN;
+        var hourNow = System.getClockTime().hour;
+
+        // At most one rebuild step per redraw.
+        if (_phase == 0 && (_sceneAt == 0 || now - _sceneAt > REBUILD
+            || fishes(cal) != _sceneFish || hourNow != _sceneHour)) {
+            _phase = 1;
+        }
+        if (_phase == 1) {
+            readHistory(now);
+            _phase = 2;
+            WatchUi.requestUpdate();
+        } else if (_phase == 2) {
+            buildContour(now);
+            _phase = 3;
+            WatchUi.requestUpdate();
+        } else if (_phase == 3) {
+            layout(dc, f, now, steps, total);
+            _phase = 4;
+            WatchUi.requestUpdate();
+        } else if (_phase == 4) {
+            if (render(f, now)) {
+                _sceneAt = now;
+                _sceneFish = fishes(cal);
+                _sceneHour = hourNow;
+            }
+            _phase = 0;
+        }
+
         dc.clearClip();
         dc.setColor(C.BLACK, C.BLACK);
         dc.clear();
@@ -305,78 +625,19 @@ class SonarView extends WatchUi.WatchFace {
 
         _secBox = Seg.clock(dc, f, CLOCK_TOP, is24);
 
-        // Air temperature in the corner left of the clock, sized for the
-        // widest time (a two-digit hour) so it never collides.
+        // Air temperature in the corner left of the clock.
         var cc = Data.conditions();
         Icons.draw(dc, Data.conditionIcon(cc != null ? cc.condition : null), 37, 50, C.GREY, null);
         Draw.s(dc, f, 43, 67, Data.temp(cc != null ? cc.temperature : null) + "°", C.WHITE, Graphics.TEXT_JUSTIFY_CENTER);
         regions.add([14, 36, 64, 82, Hold.CURRENT_WEATHER]);
 
-        if (_ys == null || now - _ysAt > 300) { buildContour(now); }
-
-        // Surface clutter
-        _seed = 77;
-        for (var x = X0; x < XN; x++) {
-            for (var y = SURF; y < SURF + 3; y++) {
-                var p = rnd(100);
-                if (p < (y < SURF + 2 ? 35 : 10)) {
-                    dc.setColor(y > SURF + 1 ? DBLUE : LBLUE, Graphics.COLOR_TRANSPARENT);
-                    dc.drawPoint(x, y);
-                }
-            }
+        // Everything under the water comes from the scene picture.
+        if (_scene != null && _sceneAt > 0) {
+            dc.drawBitmap(X0, SURF, _scene);
+        } else {
+            dc.setColor(LBLUE, Graphics.COLOR_TRANSPARENT);
+            dc.drawLine(X0, SURF, XN, SURF);
         }
-
-        // Bottom
-        for (var x = X0; x < XN; x++) {
-            var y = floorAt(x);
-            if (x - X0 < _firstCol) {
-                // No heart rate history this far back: a faint dotted bottom.
-                if (x % 3 == 0) {
-                    dc.setColor(C.DARK, Graphics.COLOR_TRANSPARENT);
-                    dc.drawPoint(x, y);
-                }
-                continue;
-            }
-            dc.setColor(C.RED, Graphics.COLOR_TRANSPARENT);
-            dc.drawLine(x, y, x, y + 3);
-            dc.setColor(C.AMBER, Graphics.COLOR_TRANSPARENT);
-            dc.drawLine(x, y + 3, x, y + 6);
-            dc.setColor(BLUE, Graphics.COLOR_TRANSPARENT);
-            dc.drawLine(x, y + 6, x, y + 14);
-            dc.setColor(DBLUE, Graphics.COLOR_TRANSPARENT);
-            dc.drawLine(x, y + 14, x, FLOOR);
-        }
-
-        // Hour labels floating in the dark blue, every 3 hours when that shows at
-        // least two, otherwise every 2, otherwise every hour.
-        var day0 = Time.today().value() - 86400;
-        var spacings = [3, 2, 1];
-        var step = 1;
-        for (var si = 0; si < 3; si++) {
-            if (labelCount(day0, (spacings[si] as Number) * 3600, now) >= 2) { step = spacings[si] as Number; break; }
-        }
-        var t = day0;
-        while (t <= now) {
-            if (labelFits(t, now)) {
-                var x = xForTime(t, now);
-                var hr24 = ((t - day0) / 3600) % 24;
-                var h12 = hr24 % 12;
-                var lab = (h12 == 0 ? 12 : h12).toString() + (hr24 < 12 ? "A" : "P");
-                Draw.s(dc, f, x, FLOOR - 6, lab, LBLUE, Graphics.TEXT_JUSTIFY_CENTER);
-            }
-            t += step * 3600;
-        }
-
-        // Ping column at "now"
-        var yb = floorAt(XN - 1);
-        dc.setColor(LBLUE, Graphics.COLOR_TRANSPARENT);
-        dc.fillRectangle(XN + 1, SURF, 3, 4);
-        dc.setColor(C.RED, Graphics.COLOR_TRANSPARENT);
-        dc.fillRectangle(XN + 1, yb, 3, 3);
-        dc.setColor(C.AMBER, Graphics.COLOR_TRANSPARENT);
-        dc.fillRectangle(XN + 1, yb + 3, 3, 3);
-        dc.setColor(DBLUE, Graphics.COLOR_TRANSPARENT);
-        dc.fillRectangle(XN + 1, yb + 6, 3, FLOOR - yb - 6);
 
         // Depth scale
         var marks = [[126, "10"], [158, "20"], [190, "30"]];
@@ -386,13 +647,6 @@ class SonarView extends WatchUi.WatchFace {
             dc.drawLine(XN + 6, m[0] as Number, XN + 9, m[0] as Number);
             Draw.s(dc, f, XN + 10, m[0] as Number, m[1] as String, C.DARK, Graphics.TEXT_JUSTIFY_LEFT);
         }
-
-        // Activity
-        var am = ActivityMonitor.getInfo();
-        var steps = (am.steps == null) ? 0 : am.steps as Number;
-        var calN = Data.activeCalories();
-        var cal = (calN == null) ? 0 : calN;
-        drawLife(dc, f, now, steps, cal, am.calories == null ? 0 : am.calories as Number);
 
         drawBobber(dc, f, cal >= CAL_GOAL);
 
@@ -420,124 +674,6 @@ class SonarView extends WatchUi.WatchFace {
         regions.add([0, SURF, 260, 214, Hold.CALORIES]);
 
         _regions = regions;
-    }
-
-    // Bait balls for steps, then fish arches for calories, hour by hour.
-    private function drawLife(dc as Graphics.Dc, f as Fonts, now as Number, steps as Number, cal as Number, total as Number) as Void {
-        var hrs = hourly(steps, total, now);
-        var midnight = Time.today().value();
-        var g = Gregorian.info(Time.now(), Time.FORMAT_SHORT);
-        var curH = g.hour as Number;
-        var day = (g.month as Number) * 32 + (g.day as Number);
-
-        // Where each hour sits on screen (null when it has scrolled off).
-        var cx = new [24];
-        for (var h = 0; h <= curH; h++) {
-            var t0 = midnight + h * 3600;
-            var t1 = (h == curH) ? now : t0 + 3600;
-            var x = xForTime((t0 + t1) / 2, now);
-            if (x >= X0 + 6 && hrs[h] != null) { cx[h] = x; }
-        }
-
-        // Bait balls
-        for (var h = 0; h <= curH; h++) {
-            if (cx[h] == null) { continue; }
-            var n = ((hrs[h] as Array)[0]) as Number;
-            if (n < 300) { continue; }
-            _seed = day * 997 + h * 31 + 5;
-            var x0 = cx[h] as Number;
-            var fl = floorAt(x0);
-            var cy = fl - 10 - rnd(11);
-            var rx = 4 + n / 300; if (rx > 14) { rx = 14; }
-            var ry = 2 + n / 700; if (ry > 6) { ry = 6; }
-            var dots = n / 50; if (dots > 40) { dots = 40; }
-            for (var i = 0; i < dots; i++) {
-                var a = rnd(628) / 100.0;
-                var r = Math.sqrt(rnd(1000) / 1000.0);
-                var px = (x0 + Math.cos(a) * rx * r).toNumber();
-                var py = (cy + Math.sin(a) * ry * r).toNumber();
-                if (py < fl - 2) {
-                    dc.setColor(rnd(10) < 6 ? LBLUE : BLUE, Graphics.COLOR_TRANSPARENT);
-                    dc.drawPoint(px, py);
-                }
-            }
-        }
-
-        // Fish: per-hour counts from the running total so they add up.
-        var counts = new [24];
-        var cum = 0;
-        var best = -1;
-        var bestCal = 0;
-        for (var h = 0; h <= curH; h++) {
-            var c = (hrs[h] == null) ? 0 : ((hrs[h] as Array)[1]) as Number;
-            counts[h] = fishes(cum + c) - fishes(cum);
-            cum += c;
-            if (cx[h] != null && c > bestCal) { bestCal = c; best = h; }
-        }
-
-        var placed = [];
-        var tag = null;
-        if (best >= 0 && (counts[best] as Number) > 0) {
-            var lab = bestCal.toString() + " CAL";
-            var tw = 16 + dc.getTextWidthInPixels(lab, f.s);
-            var bx = (cx[best] as Number) - 8;
-            if (bx > XN - 16 - tw) { bx = XN - 16 - tw; }      // clear of the bobber line
-            if (bx < 72) { bx = 72; }                        // clear of the BPM readout
-            var by = SURF + 34;
-            tag = [bx - 2, by - 16, bx + tw + 2, by - 3, bx, by, lab];
-            arch(dc, bx + 8, by, true);                      // the tagged fish sits under its tag
-            placed.add([bx + 8, by]);
-            counts[best] = (counts[best] as Number) - 1;
-        }
-        // Fish go into a coarse grid of slots (one fish per slot), searching
-        // outward from their hour's column. The work is bounded by the slot
-        // count no matter how many fish there are, which keeps the face inside
-        // the watch's time limit even when an hour is crowded.
-        var gw = (XN - X0) / CELL_W;
-        var y0 = SURF + 24;
-        var gh = (FLOOR - 30 - y0) / CELL_H;
-        var taken = new [gw * gh];
-        for (var gy = 0; gy < gh; gy++) {
-            for (var gx = 0; gx < gw; gx++) {
-                var x = X0 + gx * CELL_W + CELL_W / 2;
-                var y = y0 + gy * CELL_H;
-                var blocked = y + 6 > floorAt(x) - 14                       // too close to the bottom
-                    || (x < 70 && y < 150)                                   // BPM readout
-                    || (x > XN - 22 && y < SURF + 40);                       // bobber line
-                if (tag != null && x >= (tag[0] as Number) - 12 && x <= (tag[2] as Number) + 12
-                    && y >= (tag[1] as Number) - 8 && y <= (tag[3] as Number) + 8) { blocked = true; }
-                taken[gy * gw + gx] = blocked;
-            }
-        }
-        var drawn = placed.size();
-        for (var h = 0; h <= curH; h++) {
-            if (cx[h] == null) { continue; }
-            var home = ((cx[h] as Number) - X0) / CELL_W;
-            if (home >= gw) { home = gw - 1; }
-            for (var k = 0; k < (counts[h] as Number) && drawn < MAX_FISH; k++) {
-                _seed = day * 1009 + h * 53 + k * 7 + 1;
-                var r0 = rnd(gh);
-                var found = -1;
-                for (var d = 0; d < 2 * gw && found < 0; d++) {
-                    var gx = home + ((d % 2 == 0) ? d / 2 : -(d + 1) / 2);   // 0, -1, +1, -2, +2 ...
-                    if (gx < 0 || gx >= gw) { continue; }
-                    for (var r = 0; r < gh; r++) {
-                        var idx = ((r0 + r) % gh) * gw + gx;
-                        if (taken[idx] != true) { found = idx; break; }
-                    }
-                }
-                if (found < 0) { break; }                              // screen is full
-                taken[found] = true;
-                drawn++;
-                var fx = X0 + (found % gw) * CELL_W + CELL_W / 2 + rnd(5) - 2;
-                var fy = y0 + (found / gw) * CELL_H + rnd(3);
-                arch(dc, fx, fy, false);
-            }
-        }
-        if (tag != null) {
-            Icons.draw(dc, :fish, tag[4] as Number, (tag[5] as Number) - 10, C.AMBER, null);
-            Draw.s(dc, f, (tag[4] as Number) + 17, (tag[5] as Number) - 10, tag[6] as String, C.AMBER, Graphics.TEXT_JUSTIFY_LEFT);
-        }
     }
 
     // A sonar fish arch with its top at y: yellow with a red core.
@@ -590,6 +726,7 @@ class SonarView extends WatchUi.WatchFace {
         WatchUi.requestUpdate();
     }
 }
+
 
 // Seven-segment LCD clock with amber Departure Mono seconds centered beside it.
 module Seg {
